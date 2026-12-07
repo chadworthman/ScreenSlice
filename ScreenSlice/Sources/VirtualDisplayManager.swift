@@ -13,14 +13,19 @@ final class VirtualDisplayManager {
     private var virtualDisplay: CGVirtualDisplay?
     private var renderWindow: NSWindow?
     private var renderView: NSView?
-    private var attachTimer: Timer?
+    private var settleTimer: Timer?
     private var screenObserver: NSObjectProtocol?
+    /// Physical displays' modes from just before the virtual display appeared.
+    private var physicalModes: [CGDirectDisplayID: Int32] = [:]
 
     /// Largest size any preset needs (16:9 → 1920 wide, 9:16 → 1920 tall).
     private static let maxPixels: UInt32 = 1920
+    /// Fixed identity, so macOS keeps one saved configuration per display combination.
+    private static let vendorID: UInt32 = 0x5C01
 
     func createDisplay(width: Int, height: Int) {
         tearDown()
+        physicalModes = Self.currentPhysicalModes()
 
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.setDispatchQueue(DispatchQueue.main)
@@ -29,8 +34,8 @@ final class VirtualDisplayManager {
         descriptor.maxPixelsHigh = Self.maxPixels
         // Physical size in mm — large enough to avoid HiDPI scaling
         descriptor.sizeInMillimeters = CGSize(width: 600, height: 340)
-        descriptor.productID = 0x5C01
-        descriptor.vendorID = 0x5C01
+        descriptor.productID = Self.vendorID
+        descriptor.vendorID = Self.vendorID
         descriptor.serialNum = 0x0001
 
         let display = CGVirtualDisplay(descriptor: descriptor)
@@ -45,7 +50,7 @@ final class VirtualDisplayManager {
         ) { [weak self] _ in
             MainActor.assumeIsolated { _ = self?.attachRenderWindow() }
         }
-        waitForScreen()
+        settle()
     }
 
     /// Switches resolution in place. The display ID is unchanged.
@@ -61,8 +66,9 @@ final class VirtualDisplayManager {
     }
 
     func tearDown() {
-        attachTimer?.invalidate()
-        attachTimer = nil
+        settleTimer?.invalidate()
+        settleTimer = nil
+        physicalModes = [:]
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
         renderWindow?.orderOut(nil)
@@ -84,25 +90,57 @@ final class VirtualDisplayManager {
         }
     }
 
-    /// WindowServer registers a new display in ~0.1 s; poll briefly rather
-    /// than waiting a fixed delay, and give up after 5 s.
-    private func waitForScreen() {
-        guard !attachRenderWindow() else { return }
-        let deadline = Date().addingTimeInterval(5)
-        attachTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.attachTick(deadline: deadline) }
+    /// Polls while the new display settles: attaches the render window as
+    /// soon as the display is an NSScreen (~0.1 s; gives up after 5 s), and
+    /// for the first 3 s undoes any mode change macOS makes to physical displays.
+    private func settle() {
+        let start = Date()
+        settleTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.settleTick(elapsed: Date().timeIntervalSince(start)) }
+        }
+        settleTick(elapsed: 0)
+    }
+
+    private func settleTick(elapsed: TimeInterval) {
+        let attached = attachRenderWindow()
+        if elapsed < 3 { restorePhysicalModes() }
+        if !attached && elapsed > 5 { ssLog("ERROR: Virtual display never appeared as a screen") }
+        if (attached && elapsed >= 3) || elapsed > 5 {
+            settleTimer?.invalidate()
+            settleTimer = nil
+            physicalModes = [:]
         }
     }
 
-    private func attachTick(deadline: Date) {
-        if attachRenderWindow() {
-            attachTimer?.invalidate()
-            attachTimer = nil
-        } else if Date() > deadline {
-            attachTimer?.invalidate()
-            attachTimer = nil
-            ssLog("ERROR: Virtual display never appeared as a screen")
+    /// Adding a display makes macOS apply the saved settings for that display
+    /// combination, or defaults if it has none: e.g. a MacBook set to 60 Hz
+    /// jumps to 120 Hz, and the panel blanks. Set it back and save it as
+    /// permanent, so macOS remembers it for this combination and the
+    /// flash doesn't come back.
+    private func restorePhysicalModes() {
+        for (id, modeID) in physicalModes {
+            guard let current = CGDisplayCopyDisplayMode(id), current.ioDisplayModeID != modeID else { continue }
+            physicalModes[id] = nil // once per display; don't fight the user
+            let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            guard let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
+                  let original = modes.first(where: { $0.ioDisplayModeID == modeID }) else { continue }
+            var config: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&config)
+            CGConfigureDisplayWithDisplayMode(config, id, original, nil)
+            let result = CGCompleteDisplayConfiguration(config, .permanently)
+            ssLog("Display \(id) changed to \(current.width)x\(current.height)@\(Int(current.refreshRate)); restored \(original.width)x\(original.height)@\(Int(original.refreshRate)) (\(result.rawValue))")
         }
+    }
+
+    private static func currentPhysicalModes() -> [CGDirectDisplayID: Int32] {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        CGGetOnlineDisplayList(16, &ids, &count)
+        var modes: [CGDirectDisplayID: Int32] = [:]
+        for id in ids.prefix(Int(count)) where CGDisplayVendorNumber(id) != vendorID {
+            if let mode = CGDisplayCopyDisplayMode(id) { modes[id] = mode.ioDisplayModeID }
+        }
+        return modes
     }
 
     /// Creates the render window, or resizes it to the display's current frame.

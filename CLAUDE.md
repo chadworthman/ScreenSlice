@@ -53,6 +53,7 @@ MenuBar (start) → AppDelegate orchestrates →
 - **Split callbacks**: `onRegionChanged` fires during drag (capture rect only); `onRegionFinished` on mouse-up (persists the region). Config updates are coalesced so only one `updateConfiguration` runs at a time.
 - **Callback-based wiring**: Managers communicate via closures set up in `AppDelegate.applicationDidFinishLaunching`. No delegates or Combine.
 - **`@MainActor`**: All manager classes are `@MainActor`. Frame delivery crosses actors via `@Sendable` closures; Carbon/Timer/notification callbacks use `MainActor.assumeIsolated`.
+- **Physical display flashes**: Adding/removing a display makes macOS apply the saved config for that display *combination* (`~/Library/Preferences/ByHost/com.apple.windowserver.displays.*.plist`), or defaults if none — e.g. a MacBook set to 60 Hz jumps to 120 Hz and the XDR panel blanks. `VirtualDisplayManager` snapshots physical modes before creating the display and, for 3 s, restores any change with `.permanently` so macOS saves it for that combination (first share in a new combination flashes once; later ones don't). Keep the descriptor's vendor/product/serial fixed so the combination identity is stable.
 - **Virtual display timing**: The display becomes an NSScreen in ~0.1 s; `VirtualDisplayManager` polls for it (5 s timeout) and resizes the render window on `didChangeScreenParametersNotification`.
 
 ## Platform & Frameworks
@@ -65,7 +66,7 @@ MenuBar (start) → AppDelegate orchestrates →
 
 ## Conventions
 
-- Logging: `ssLog()` writes to `NSLog` (viewable via Console.app)
+- Logging: `ssLog()` writes public `os.Logger` messages (subsystem `com.chadworthman.screenslice`). View with `/usr/bin/log stream --predicate 'subsystem == "com.chadworthman.screenslice"'` — use the full path in zsh, where `log` is a builtin.
 - App runs as `.accessory` activation policy (menu bar only, no Dock icon)
 - Virtual display resolution matches capture aspect ratio (e.g. 4:3 → 1440×1080, 16:9 → 1920×1080, 3:4 → 1080×1440)
 - Bundle ID `com.chadworthman.screenslice`
