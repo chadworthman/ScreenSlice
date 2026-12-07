@@ -2,20 +2,21 @@ import Cocoa
 
 /// Full-screen transparent window that dims everything except the capture frame.
 class OverlayWindow: NSWindow {
-    private(set) var overlayView: OverlayContentView!
+    let overlayView: OverlayContentView
 
     init(screen: NSScreen) {
+        // Screen-local coordinates: (0,0) is this screen's bottom-left corner
+        overlayView = OverlayContentView(frame: NSRect(origin: .zero, size: screen.frame.size))
         super.init(
             contentRect: screen.frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
+        setFrame(screen.frame, display: false)
 
-        let contentView = OverlayContentView(frame: screen.frame)
-        self.overlayView = contentView
-        contentView.overlayWindow = self
-        self.contentView = contentView
+        overlayView.overlayWindow = self
+        contentView = overlayView
 
         self.isOpaque = false
         self.backgroundColor = .clear

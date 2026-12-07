@@ -16,8 +16,14 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 # Copy binary
 cp "$BUILD_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-# Copy Info.plist
+# Copy Info.plist, stamped with VERSION (default: highest vX.Y.Z git tag, minus the "v")
 cp "ScreenSlice/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+VERSION="${VERSION:-$(git tag --list "v*" --sort=-v:refname 2>/dev/null | head -1 | sed "s/^v//")}"
+if [ -n "$VERSION" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" \
+                          -c "Set :CFBundleVersion $VERSION" "$APP_BUNDLE/Contents/Info.plist"
+  echo "Version: $VERSION"
+fi
 
 # Create PkgInfo
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"

@@ -9,13 +9,14 @@ swift build                    # Debug build
 swift build -c release         # Release build
 ./scripts/build-app.sh         # Release build + .app bundle + codesign
 ./scripts/rebuild.sh           # Reset TCC + build + launch
+./scripts/release.sh 1.0.4 "summary"  # Bump plist, build, zip, tag, gh release
 ```
 
-The build script outputs to `.build/release/ScreenSlice.app`. `rebuild.sh` resets Screen Recording permissions (stale after re-codesign), builds, and launches in one step. No test suite exists; testing is manual (launch app, verify sharing lifecycle, test in Zoom/Meet).
+The build script outputs to `.build/release/ScreenSlice.app` and stamps the version from the highest `vX.Y.Z` tag (override with `VERSION=`). `rebuild.sh` resets Screen Recording permissions (stale after re-codesign), builds, and launches in one step. No test suite exists; testing is manual (launch app, verify sharing lifecycle, test in Zoom/Meet).
 
 ## Architecture
 
-ScreenSlice is a macOS menu bar app (~1150 lines of Swift) that captures a user-selected screen region and presents it as a virtual display for screen sharing. It uses Swift Package Manager with two targets:
+ScreenSlice is a macOS menu bar app (~1200 lines of Swift) that captures a user-selected screen region and presents it as a virtual display for screen sharing. It uses Swift Package Manager with two targets:
 
 - **CGVirtualDisplayPrivate** — C target bridging Apple's private `CGVirtualDisplay` API via an Objective-C header
 - **ScreenSlice** — The executable, depending on the above
@@ -24,9 +25,9 @@ ScreenSlice is a macOS menu bar app (~1150 lines of Swift) that captures a user-
 
 ```
 MenuBar (start) → AppDelegate orchestrates →
-  1. OverlayWindow appears (dimming + resizable frame)
+  1. OverlayWindow appears on the screen under the mouse (dimming + resizable frame)
   2. VirtualDisplayManager creates CGVirtualDisplay (resolution matches aspect ratio)
-  3. ScreenCaptureManager starts SCStream for the frame region
+  3. ScreenCaptureManager starts SCStream for the frame region, output scaled to the virtual display's pixel size
   4. Captured IOSurface frames → VirtualDisplayManager renders to window on virtual display
   5. Meeting app shares the "ScreenSlice" display
 ```
@@ -35,20 +36,24 @@ MenuBar (start) → AppDelegate orchestrates →
 
 | File | Role |
 |------|------|
-| `AppDelegate.swift` | Orchestrator — wires all managers together, owns sharing lifecycle |
-| `MenuBarController.swift` | NSStatusItem menu with start/stop, aspect ratio presets (landscape + portrait), audio toggle, dim slider, GitHub link |
-| `VirtualDisplayManager.swift` | Creates CGVirtualDisplay, renders IOSurface frames to a window on it |
-| `ScreenCaptureManager.swift` | SCStream setup, coordinate conversion (NSScreen↔CoreGraphics), capture rect updates |
+| `AppDelegate.swift` | Orchestrator — wires all managers together, owns sharing lifecycle, handles system-stopped streams |
+| `MenuBarController.swift` | NSStatusItem menu: start/stop, aspect ratio presets, dim slider, Launch at Login (SMAppService), version/GitHub link |
+| `Preferences.swift` | `AspectPreset` list + pixel sizes; UserDefaults for preset, dim level, normalized region |
+| `GlobalHotKey.swift` | ⌃⌥⌘S start/stop via Carbon `RegisterEventHotKey` (no Accessibility permission needed) |
+| `VirtualDisplayManager.swift` | Creates CGVirtualDisplay, switches its mode in place, renders IOSurface frames to a window on it |
+| `ScreenCaptureManager.swift` | SCStream setup, coordinate conversion (screen-local bottom-left ↔ top-left), coalesced config updates |
 | `OverlayWindow.swift` | Borderless always-on-top transparent window |
 | `OverlayContentView.swift` | Even-odd fill dimming, corner dot handles, edge bar handles (centered resize), top + bottom drag bars, aspect ratio enforcement with bounds clamping |
 
 ### Critical Patterns
 
-- **Coordinate systems**: NSScreen uses bottom-left origin; CoreGraphics uses top-left. `ScreenCaptureManager` handles the conversion — get this wrong and capture rects are mispositioned.
-- **Split callbacks**: `onRegionChanged` fires during drag (lightweight — updates capture rect only). Expensive operations like virtual display recreation should only happen on mouse-up to avoid jank.
-- **Callback-based wiring**: Managers communicate via closures (`onFrameReceived`, `onRegionChanged`, `onRegionFinished`, `onStartStop`) set up in `AppDelegate.applicationDidFinishLaunching`. No delegates or Combine.
-- **`@MainActor` + `@unchecked Sendable`**: All manager classes are `@MainActor`. Cross-actor closure passing uses `@unchecked Sendable`.
-- **Virtual display timing**: 1-second delay after creating CGVirtualDisplay before creating the render window, so macOS WindowServer registers the display first.
+- **Coordinate systems**: The overlay view and capture regions use *screen-local* points with a bottom-left origin ((0,0) = that screen's corner, so secondary monitors work). `ScreenCaptureManager` flips to the display-relative top-left origin SCStream wants.
+- **Keep the display ID stable**: Never recreate the CGVirtualDisplay mid-share — a new ID silently ends the meeting app's share. Resolution changes re-apply `CGVirtualDisplaySettings` with a single mode (descriptor max is 1920×1920); this keeps the ID and takes ~80 ms. `CGDisplayCopyAllDisplayModes` doesn't list portrait modes, so don't switch modes via CGConfigureDisplay.
+- **Capture output size**: SCStream `width`/`height` are the virtual display's pixel size, not the region's point size — ScreenCaptureKit samples at native Retina resolution and scales, and buffers stay fixed-size during drags.
+- **Split callbacks**: `onRegionChanged` fires during drag (capture rect only); `onRegionFinished` on mouse-up (persists the region). Config updates are coalesced so only one `updateConfiguration` runs at a time.
+- **Callback-based wiring**: Managers communicate via closures set up in `AppDelegate.applicationDidFinishLaunching`. No delegates or Combine.
+- **`@MainActor`**: All manager classes are `@MainActor`. Frame delivery crosses actors via `@Sendable` closures; Carbon/Timer/notification callbacks use `MainActor.assumeIsolated`.
+- **Virtual display timing**: The display becomes an NSScreen in ~0.1 s; `VirtualDisplayManager` polls for it (5 s timeout) and resizes the render window on `didChangeScreenParametersNotification`.
 
 ## Platform & Frameworks
 
@@ -63,4 +68,5 @@ MenuBar (start) → AppDelegate orchestrates →
 - Logging: `ssLog()` writes to `NSLog` (viewable via Console.app)
 - App runs as `.accessory` activation policy (menu bar only, no Dock icon)
 - Virtual display resolution matches capture aspect ratio (e.g. 4:3 → 1440×1080, 16:9 → 1920×1080, 3:4 → 1080×1440)
+- Bundle ID `com.chadworthman.screenslice`
 - Ad-hoc codesigning only (no Developer ID) — TCC permissions reset on rebuild

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-BUNDLE_ID="com.screenslice.app"
+BUNDLE_ID="com.chadworthman.screenslice"
 APP_BUNDLE=".build/release/ScreenSlice.app"
 
 # Reset screen recording permission (stale after re-codesign)

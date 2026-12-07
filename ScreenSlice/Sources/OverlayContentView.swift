@@ -314,6 +314,21 @@ class OverlayContentView: NSView {
 
     // MARK: - Display Bounds
 
+    /// Sets the clear region, reshaped to the locked aspect ratio (keeping its
+    /// center and height) and shrunk/shifted to fit on screen.
+    func setRegion(_ rect: NSRect) {
+        let b = bounds
+        let ratio = aspectRatio ?? (rect.width / max(rect.height, 1))
+        var h = rect.height
+        var w = h * ratio
+        let scale = min(1, b.width / w, b.height / h)
+        w *= scale
+        h *= scale
+        let x = min(max(rect.midX - w / 2, b.minX), b.maxX - w)
+        let y = min(max(rect.midY - h / 2, b.minY), b.maxY - h)
+        clearRegion = NSRect(x: x, y: y, width: w, height: h)
+    }
+
     private func clampToDisplay(_ rect: NSRect) -> NSRect {
         var r = rect
         let b = bounds

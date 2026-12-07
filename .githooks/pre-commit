@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Pre-commit safety checks: secrets, big files, conflict markers, syntax.
+# No dependencies beyond git, python3 and (optionally) node.
+#
+#   Bypass once:        git commit --no-verify
+#   Allow a big file:   add a glob to .githooks/allow-large (one per line)
+#   Skip syntax checks: add a glob to .githooks/skip-syntax (templates, fixtures)
+#   Allow a secret-looking line: add the comment  pragma: allowlist secret
+#   Scan every tracked file:  .githooks/pre-commit --all
+#   Enable after clone: git config core.hooksPath .githooks
+
+set -u
+MAX_BYTES=$((5 * 1024 * 1024))
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+cd "$ROOT" || exit 1
+
+if [ "${1:-}" = "--all" ]; then
+  MODE=all
+  list_files() { git ls-files -z; }
+  content() { cat -- "$1"; }
+  size_of() { wc -c < "$1" | tr -d ' '; }
+  added_lines() { cat -- "$1"; }
+else
+  MODE=staged
+  list_files() { git diff --cached --name-only --diff-filter=ACMR -z; }
+  content() { git show ":$1"; }
+  size_of() { git cat-file -s ":$1"; }
+  # Only lines this commit adds, so old content never blocks a commit.
+  added_lines() { git diff --cached -U0 --no-color -- "$1" | sed -n 's/^+//p' | grep -v '^++ '; }
+fi
+
+# Per-repo glob lists, one pattern per line, # for comments.
+read_globs() { [ -f "$1" ] && grep -vE '^[[:space:]]*(#|$)' "$1"; }
+matches() {  # matches <file> <globfile>
+  local pat
+  while IFS= read -r pat; do
+    # shellcheck disable=SC2254
+    case "$1" in $pat) return 0 ;; esac
+  done < <(read_globs "$2")
+  return 1
+}
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+FAIL=0
+fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; FAIL=1; }
+
+SECRET_RE='AKIA[0-9A-Z]{16}|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|sk_live_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20}'
+CONFLICT_RE='^(<<<<<<< |>>>>>>> |=======$)'
+
+while IFS= read -r -d '' f; do
+  base=${f##*/}
+
+  # 1. Files that should never be committed
+  case "$base" in
+    .env|.env.local|.env.*.local|.env.production|.env.development|*.pem|*.key|*.p12|*.pfx|id_rsa|id_ed25519|id_ecdsa|deploy-key|admin-pass.txt|credentials.json|.netrc|.npmrc-auth)
+      fail "$f: secret-bearing file name (keep it in .gitignore)"; continue ;;
+  esac
+
+  [ -f "$f" ] || [ "$MODE" = staged ] || continue
+
+  # 2. Size
+  sz=$(size_of "$f" 2>/dev/null || echo 0)
+  if [ "$sz" -gt "$MAX_BYTES" ]; then
+    matches "$f" .githooks/allow-large || fail "$f: $(awk -v b="$sz" 'BEGIN{printf "%.1f", b/1048576}') MB is over the 5 MB limit (add to .githooks/allow-large if intended)"
+    continue  # don't text-scan big blobs
+  fi
+
+  # Skip binaries for the text checks
+  case "$base" in
+    *.png|*.jpg|*.jpeg|*.gif|*.webp|*.avif|*.ico|*.pdf|*.zip|*.gz|*.tgz|*.kmz|*.mp4|*.mov|*.mp3|*.woff|*.woff2|*.ttf|*.otf|*.db|*.sqlite|*.glb|*.ply|*.laz|*.tif|*.tiff) continue ;;
+  esac
+  lines=$(added_lines "$f" 2>/dev/null)
+  [ -n "$lines" ] || continue
+
+  # 3. Secrets
+  hit=$(printf '%s\n' "$lines" | grep -E "$SECRET_RE" | grep -v 'pragma: allowlist secret' | head -1)
+  [ -n "$hit" ] && fail "$f: looks like a credential: $(printf '%s' "$hit" | cut -c1-80)"
+
+  # 4. Conflict markers
+  case "$base" in *.md|*.rst|*.txt) ;; *)
+    printf '%s\n' "$lines" | grep -qE "$CONFLICT_RE" && fail "$f: merge conflict marker" ;;
+  esac
+
+  # 5. Syntax
+  matches "$f" .githooks/skip-syntax && continue
+  case "$base" in
+    tsconfig*.json|jsconfig*.json|*.jsonc|devcontainer.json|settings.json|launch.json|extensions.json) ;;
+    *.json)
+      content "$f" > "$TMP/x.json"
+      python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$TMP/x.json" 2>/dev/null \
+        || fail "$f: invalid JSON" ;;
+    *.py)
+      content "$f" > "$TMP/x.py"
+      python3 -I -c 'import sys; compile(open(sys.argv[1],"rb").read(), sys.argv[2], "exec")' "$TMP/x.py" "$f" 2>"$TMP/err" \
+        || fail "$f: Python syntax error: $(tail -1 "$TMP/err")" ;;
+    *.js|*.mjs|*.cjs)
+      if command -v node >/dev/null 2>&1; then
+        ext=${base##*.}
+        content "$f" > "$TMP/x.$ext"
+        node --check "$TMP/x.$ext" 2>"$TMP/err" \
+          || fail "$f: JavaScript syntax error: $(grep -m1 -E 'Error' "$TMP/err")"
+      fi ;;
+  esac
+done < <(list_files)
+
+if [ $FAIL = 1 ]; then
+  printf '\nPre-commit checks failed. Fix the above, or bypass once with: git commit --no-verify\n' >&2
+  exit 1
+fi
+exit 0

@@ -5,11 +5,11 @@
     <key>CFBundleName</key>
     <string>ScreenSlice</string>
     <key>CFBundleIdentifier</key>
-    <string>com.screenslice.app</string>
+    <string>com.chadworthman.screenslice</string>
     <key>CFBundleVersion</key>
-    <string>1.0</string>
+    <string>1.0.3</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.0.3</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>

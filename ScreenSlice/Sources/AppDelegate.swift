@@ -6,69 +6,33 @@ func ssLog(_ message: String) {
 }
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private let menuBar = MenuBarController()
     private let virtualDisplay = VirtualDisplayManager()
     private let captureManager = ScreenCaptureManager()
+    private let hotKey = GlobalHotKey()
     private var overlayWindow: OverlayWindow?
 
     private var isSharing = false
-    private var currentAspectRatio: CGFloat = 4.0 / 3.0
-    private var currentPresetIndex: Int = 0
+    private var isStarting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        menuBar.setup()
+        menuBar.setup(presetIndex: Preferences.presetIndex, dimOpacity: Preferences.dimOpacity)
 
-        menuBar.onStartStop = { [weak self] in
-            guard let self else { return }
-            if isSharing {
-                Task { await self.stopSharing() }
-            } else {
-                Task { await self.startSharing() }
-            }
-        }
+        menuBar.onStartStop = { [weak self] in self?.toggleSharing() }
+        hotKey.register { [weak self] in self?.toggleSharing() }
 
-        menuBar.onAspectRatioChanged = { [weak self] ratio, presetIndex in
-            self?.changeAspectRatio(ratio, presetIndex: presetIndex)
+        menuBar.onAspectRatioChanged = { [weak self] index in
+            self?.changeAspectRatio(presetIndex: index)
         }
 
         menuBar.onDimOpacityChanged = { [weak self] opacity in
+            Preferences.dimOpacity = opacity
             self?.overlayWindow?.overlayView.dimOpacity = opacity
         }
 
-        menuBar.onAudioToggled = { [weak self] enabled in
-            guard let self else { return }
-            Task {
-                try? await self.captureManager.setAudio(enabled)
-            }
-        }
-
-        menuBar.onCheckPermissions = {
-            Task {
-                do {
-                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                    let msg = """
-                    Screen Recording: Authorized
-                    Displays: \(content.displays.count)
-                    Windows: \(content.windows.count)
-                    Apps: \(content.applications.count)
-                    """
-                    ssLog(msg)
-                    let alert = NSAlert()
-                    alert.messageText = "Permissions OK"
-                    alert.informativeText = msg
-                    alert.runModal()
-                } catch {
-                    let msg = "Screen Recording: DENIED\nError: \(error)"
-                    ssLog(msg)
-                    let alert = NSAlert()
-                    alert.messageText = "Permission Error"
-                    alert.informativeText = msg
-                    alert.runModal()
-                }
-            }
-        }
+        menuBar.onCheckPermissions = { Task { await Self.checkPermissions() } }
 
         menuBar.onQuit = { [weak self] in
             Task {
@@ -76,95 +40,79 @@ class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
                 NSApp.terminate(nil)
             }
         }
+
+        captureManager.onFrameReceived = { [weak self] surface in
+            Task { @MainActor in self?.virtualDisplay.renderFrame(surface) }
+        }
+
+        captureManager.onStopped = { [weak self] error in
+            Task { await self?.handleStreamStopped(error) }
+        }
     }
 
     // MARK: - Sharing Lifecycle
 
+    private func toggleSharing() {
+        Task { isSharing ? await stopSharing() : await startSharing() }
+    }
+
     private func startSharing() async {
-        ssLog("startSharing called")
-        guard let screen = NSScreen.main else {
-            ssLog("ERROR: No main screen found")
+        guard !isSharing, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
+
+        // Share from the screen the mouse is on (the ultrawide, usually)
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main else {
+            ssLog("ERROR: No screen found")
             return
         }
+        let preset = Preferences.preset
 
-        // Calculate default frame: centered, aspect-ratio correct, ~60% of screen height
-        let screenFrame = screen.frame
-        let frameHeight = screenFrame.height * 0.6
-        let frameWidth = frameHeight * currentAspectRatio
-        let frameX = screenFrame.midX - frameWidth / 2
-        let frameY = screenFrame.midY - frameHeight / 2
-        let captureRegion = NSRect(x: frameX, y: frameY, width: frameWidth, height: frameHeight)
-        ssLog("Capture region: \(captureRegion)")
-
-        // 1. Create overlay
-        ssLog("Creating overlay window...")
+        // 1. Overlay, with the last-used region (or a centered frame at 60% height)
         let overlay = OverlayWindow(screen: screen)
-        overlay.overlayView.aspectRatio = currentAspectRatio
-        overlay.overlayView.clearRegion = captureRegion
+        let view = overlay.overlayView
+        view.aspectRatio = preset.ratio
+        view.dimOpacity = Preferences.dimOpacity
+        let bounds = view.bounds
+        let defaultHeight = bounds.height * 0.6
+        let defaultRegion = NSRect(x: bounds.midX - defaultHeight * preset.ratio / 2,
+                                   y: bounds.midY - defaultHeight / 2,
+                                   width: defaultHeight * preset.ratio, height: defaultHeight)
+        view.setRegion(Preferences.region(in: bounds) ?? defaultRegion)
+
+        view.onRegionChanged = { [weak self] region in
+            self?.captureManager.updateCaptureRect(region)
+        }
+        view.onRegionFinished = { region in
+            Preferences.saveRegion(region, in: bounds)
+        }
         overlay.show()
-        self.overlayWindow = overlay
-        ssLog("Overlay shown")
+        overlayWindow = overlay
 
-        // 2. Create virtual display matching capture aspect ratio
-        let (vw, vh) = displayDimensions(for: currentAspectRatio)
-        ssLog("Creating virtual display \(vw)x\(vh)...")
-        virtualDisplay.createDisplay(width: vw, height: vh)
-        ssLog("Virtual display created, displayID=\(virtualDisplay.displayID)")
+        // 2. Virtual display at the preset's resolution
+        let size = preset.pixelSize
+        virtualDisplay.createDisplay(width: size.width, height: size.height)
+        ssLog("Virtual display \(size.width)x\(size.height), displayID=\(virtualDisplay.displayID)")
 
-        // 3. Connect frame updates from overlay to capture manager
-        // During drag: only update capture rect (lightweight)
-        overlay.overlayView.onRegionChanged = { [weak self] newRegion in
-            guard let self else { return }
-            Task {
-                try? await self.captureManager.updateCaptureRect(newRegion)
-            }
-        }
-
-        // On mouse-up: recreate virtual display if aspect ratio changed
-        overlay.overlayView.onRegionFinished = { [weak self] finalRegion in
-            guard let self else { return }
-            let regionRatio = finalRegion.width / finalRegion.height
-            let (vw, vh) = self.displayDimensions(for: regionRatio)
-            if vw != self.virtualDisplay.currentWidth || vh != self.virtualDisplay.currentHeight {
-                ssLog("Region finished — updating virtual display to \(vw)x\(vh)")
-                self.virtualDisplay.updateResolution(width: vw, height: vh)
-            }
-        }
-
-        // 4. Connect capture output to virtual display
-        captureManager.onFrameReceived = { [weak self] surface in
-            Task { @MainActor in
-                self?.virtualDisplay.renderFrame(surface)
-            }
-        }
-
-        // 5. Start capture
-        ssLog("Starting capture...")
+        // 3. Capture the region, scaled to the virtual display's size
         do {
-            try await captureManager.startCapture(rect: captureRegion, fps: 30, audio: false)
+            try await captureManager.startCapture(displayID: screen.displayID, rect: view.clearRegion,
+                                                  outputSize: size, fps: 30)
             isSharing = true
             menuBar.updateSharingState(true)
-            ssLog("Capture started successfully")
+            ssLog("Capture started")
         } catch {
             ssLog("Failed to start capture: \(error)")
-            ssLog("Error type: \(type(of: error))")
             overlay.hide()
             overlayWindow = nil
             virtualDisplay.tearDown()
-
-            let alert = NSAlert()
-            alert.messageText = "Screen Recording Permission Required"
-            alert.informativeText = "ScreenSlice needs Screen Recording permission to capture your display.\n\nGo to System Settings → Privacy & Security → Screen Recording, and enable ScreenSlice. You may need to quit and relaunch after granting access."
-            alert.addButton(withTitle: "Open System Settings")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
-            }
+            showStartError(error)
         }
     }
 
     private func stopSharing() async {
-        try? await captureManager.stopCapture()
+        await captureManager.stopCapture()
         overlayWindow?.hide()
         overlayWindow = nil
         virtualDisplay.tearDown()
@@ -172,63 +120,73 @@ class AppDelegate: NSObject, NSApplicationDelegate, @unchecked Sendable {
         menuBar.updateSharingState(false)
     }
 
-    private func changeAspectRatio(_ ratio: CGFloat, presetIndex: Int) {
-        // Warn user if sharing is active — changing aspect ratio recreates the
-        // virtual display with a new ID, which disconnects meeting apps.
-        if isSharing {
-            let alert = NSAlert()
-            alert.messageText = "Change Aspect Ratio?"
-            alert.informativeText = "Changing the aspect ratio while sharing will stop the current screen share. You'll need to re-select the ScreenSlice display in your meeting app.\n\nDo you want to continue?"
-            alert.addButton(withTitle: "Change Aspect Ratio")
-            alert.addButton(withTitle: "Cancel")
-            alert.alertStyle = .warning
-            if alert.runModal() != .alertFirstButtonReturn {
-                menuBar.revertPreset(to: currentPresetIndex)
-                return
-            }
+    /// The system ended the stream. Clean up so the UI doesn't claim we're
+    /// still sharing a frozen frame.
+    private func handleStreamStopped(_ error: Error) async {
+        guard isSharing else { return }
+        await stopSharing()
+
+        // Stopped from the macOS screen-sharing menu: the user meant it
+        if (error as? SCStreamError)?.code == .userStopped { return }
+
+        let alert = NSAlert()
+        alert.messageText = "Sharing Stopped"
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
+    }
+
+    /// Switches resolution in place: the virtual display keeps its ID, so
+    /// meeting apps carry on sharing.
+    private func changeAspectRatio(presetIndex: Int) {
+        Preferences.presetIndex = presetIndex
+        let preset = Preferences.preset
+        guard let view = overlayWindow?.overlayView else { return }
+
+        view.aspectRatio = preset.ratio
+        view.setRegion(view.clearRegion)
+        Preferences.saveRegion(view.clearRegion, in: view.bounds)
+
+        let size = preset.pixelSize
+        ssLog("Aspect ratio \(preset.name) → \(size.width)x\(size.height)")
+        virtualDisplay.setResolution(width: size.width, height: size.height)
+        captureManager.setOutputSize(width: size.width, height: size.height)
+        captureManager.updateCaptureRect(view.clearRegion)
+    }
+
+    // MARK: - Alerts
+
+    private func showStartError(_ error: Error) {
+        let alert = NSAlert()
+        guard !CGPreflightScreenCaptureAccess() else {
+            alert.messageText = "Couldn't Start Sharing"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            return
         }
-
-        currentPresetIndex = presetIndex
-        currentAspectRatio = ratio
-        overlayWindow?.overlayView.aspectRatio = ratio
-
-        // Recalculate region with new aspect ratio, keeping center and height
-        if let overlay = overlayWindow {
-            var region = overlay.overlayView.clearRegion
-            let centerX = region.midX
-            let centerY = region.midY
-            region.size.width = region.size.height * ratio
-            region.origin.x = centerX - region.width / 2
-            region.origin.y = centerY - region.height / 2
-            overlay.overlayView.clearRegion = region
-            overlay.overlayView.onRegionChanged?(region)
-        }
-
-        // Recreate virtual display to match new aspect ratio
-        if virtualDisplay.isActive {
-            let (vw, vh) = displayDimensions(for: ratio)
-            ssLog("Aspect ratio changed — updating virtual display to \(vw)x\(vh)")
-            virtualDisplay.updateResolution(width: vw, height: vh)
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = "Enable ScreenSlice in System Settings → Privacy & Security → Screen Recording, then quit and relaunch it."
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
         }
     }
 
-    /// Computes virtual display dimensions for a given aspect ratio.
-    /// For landscape (ratio >= 1): base height 1080, compute width.
-    /// For portrait (ratio < 1): base width 1080, compute height.
-    /// Dimensions are rounded to the nearest even number.
-    private func displayDimensions(for ratio: CGFloat) -> (Int, Int) {
-        if ratio >= 1.0 {
-            let height = 1080
-            let width = Int(round(CGFloat(height) * ratio / 2.0)) * 2
-            return (width, height)
-        } else {
-            let width = 1080
-            let height = Int(round(CGFloat(width) / ratio / 2.0)) * 2
-            return (width, height)
+    private static func checkPermissions() async {
+        let alert = NSAlert()
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            alert.messageText = "Permissions OK"
+            alert.informativeText = "Screen Recording: Authorized\nDisplays: \(content.displays.count)"
+        } catch {
+            alert.messageText = "Permission Error"
+            alert.informativeText = "Screen Recording: Denied\n\(error.localizedDescription)"
         }
+        ssLog("\(alert.messageText): \(alert.informativeText)")
+        alert.runModal()
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
-        return true
+        true
     }
 }
