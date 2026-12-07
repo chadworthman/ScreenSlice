@@ -35,7 +35,7 @@ cp -r .build/release/ScreenSlice.app /Applications/
 To publish a release (tags, zips, and creates the GitHub release with install notes):
 
 ```bash
-./scripts/release.sh 1.0.4 "What's new in one line"
+./scripts/release.sh 1.0.6 "What's new in one line"
 ```
 
 ## Usage
@@ -62,6 +62,11 @@ ScreenSlice requires **Screen Recording** permission. On first launch, macOS wil
 
 Use **Check Permissions** in the menu bar to verify access.
 
+## Troubleshooting
+
+- **Laptop screen flashes once when sharing starts.** Adding a display makes macOS apply its saved settings for that combination of displays, which can change another screen's refresh rate (e.g. a MacBook set to 60 Hz jumping to 120 Hz). ScreenSlice changes it back and macOS remembers, so it only happens the first time with a new monitor setup.
+- **Logs:** `/usr/bin/log stream --predicate 'subsystem == "com.chadworthman.screenslice"'` (use the full path in zsh, where `log` is a built-in).
+
 ## Tech Stack
 
 - Swift 6, AppKit (SwiftUI only for the app entry point)
@@ -71,6 +76,6 @@ Use **Check Permissions** in the menu bar to verify access.
 
 ## Limitations
 
-- CGVirtualDisplay is a private API and may break in future macOS updates
+- CGVirtualDisplay is a private API and may break in future macOS updates (last tested on macOS 27.2)
 - The virtual display resolution adapts to the selected aspect ratio but uses a fixed base dimension (1080)
 - No code signing with a Developer ID -- TCC permissions reset on rebuild, and macOS asks you to approve the first launch
