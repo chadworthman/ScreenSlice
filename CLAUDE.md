@@ -9,14 +9,14 @@ swift build                    # Debug build
 swift build -c release         # Release build
 ./scripts/build-app.sh         # Release build + .app bundle + codesign
 ./scripts/rebuild.sh           # Reset TCC + build + launch
-./scripts/release.sh 1.0.4 "summary"  # Bump plist, build, zip, tag, gh release
+./scripts/release.sh 1.0.6 "summary"  # Bump plist, commit+push, build, zip, tag, gh release
 ```
 
-The build script outputs to `.build/release/ScreenSlice.app` and stamps the version from the highest `vX.Y.Z` tag (override with `VERSION=`). `rebuild.sh` resets Screen Recording permissions (stale after re-codesign), builds, and launches in one step. No test suite exists; testing is manual (launch app, verify sharing lifecycle, test in Zoom/Meet).
+The build script outputs to `.build/release/ScreenSlice.app` and stamps the version from the highest `vX.Y.Z` tag (override with `VERSION=`). `rebuild.sh` resets Screen Recording permissions (stale after re-codesign), builds, and launches in one step; use `./scripts/build-app.sh && open .build/release/ScreenSlice.app` to skip the reset. Releases: work on `dev`, run `release.sh` there (it commits the plist bump to the current branch), then PR `dev` → `master` and fast-forward `dev`. No test suite exists; testing is manual (launch app, verify sharing lifecycle, test in Zoom/Meet).
 
 ## Architecture
 
-ScreenSlice is a macOS menu bar app (~1200 lines of Swift) that captures a user-selected screen region and presents it as a virtual display for screen sharing. It uses Swift Package Manager with two targets:
+ScreenSlice is a macOS menu bar app (~1250 lines of Swift) that captures a user-selected screen region and presents it as a virtual display for screen sharing. It uses Swift Package Manager with two targets:
 
 - **CGVirtualDisplayPrivate** — C target bridging Apple's private `CGVirtualDisplay` API via an Objective-C header
 - **ScreenSlice** — The executable, depending on the above
@@ -58,7 +58,7 @@ MenuBar (start) → AppDelegate orchestrates →
 
 ## Platform & Frameworks
 
-- **macOS 15.0+ (Sequoia)**, Swift 6.0
+- **macOS 15.0+ (Sequoia)**, Swift 6.0 — last tested on macOS 27.2 / Swift 6.4
 - **ScreenCaptureKit** for hardware-accelerated region capture
 - **CGVirtualDisplay** (private API) for virtual display — may break in future macOS versions
 - **IOSurface** for zero-copy frame delivery
