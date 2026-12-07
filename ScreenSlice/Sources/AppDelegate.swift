@@ -1,8 +1,12 @@
 import Cocoa
+import OSLog
 import ScreenCaptureKit
 
+private let logger = Logger(subsystem: "com.chadworthman.screenslice", category: "app")
+
+/// Public so messages are readable in Console / `log stream` (NSLog's are redacted).
 func ssLog(_ message: String) {
-    NSLog("ScreenSlice: %@", message)
+    logger.notice("\(message, privacy: .public)")
 }
 
 @MainActor
