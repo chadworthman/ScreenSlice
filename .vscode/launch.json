@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ScreenSlice}",
+            "name": "Debug ScreenSlice",
+            "target": "ScreenSlice",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug ScreenSlice"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:ScreenSlice}",
+            "name": "Release ScreenSlice",
+            "target": "ScreenSlice",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release ScreenSlice"
+        }
+    ]
+}
